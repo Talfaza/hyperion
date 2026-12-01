@@ -424,16 +424,25 @@ mkdir -p /etc/hyperion-sub/deep && echo x > /etc/hyperion-sub/deep/file; s
 touch /boot/hyperion-boot-test; s
 cat /etc/hostname > /dev/null
 echo ignored > /tmp/hyperion-not-watched
+printf "user = app\ndb_password = hunter2xyz\n" > /etc/hyperion-app.conf; s
+printf "user = app\ndb_password = rotated9abc\n" > /etc/hyperion-app.conf; s
 useradd -M -s /sbin/nologin hyperionx; s
 userdel hyperionx; s
 sh -c "echo one > /etc/hyperion-race"; sh -c "echo two >> /etc/hyperion-race"; s
 echo "* * * * * root true" > /var/tmp/hyperion-payload && ln /var/tmp/hyperion-payload /etc/hyperion-linked; s
-rm $F /etc/hyperion-moved /boot/hyperion-boot-test /etc/hyperion-race /etc/hyperion-linked /var/tmp/hyperion-payload
+rm $F /etc/hyperion-moved /boot/hyperion-boot-test /etc/hyperion-race /etc/hyperion-linked /var/tmp/hyperion-payload /etc/hyperion-app.conf
 rm -r /etc/hyperion-sub
 sleep 1; kill -INT $W $R; wait $W $R
 cat /tmp/raw.json; echo "=== $(echo merged)"; cat /tmp/watch.json; echo "=== $(echo stderr)"; cat /tmp/raw.err /tmp/watch.err'`)
 			if err != nil {
 				t.Fatalf("watch run: %v\n%s", err, out)
+			}
+			// The secrets are in the script, so in every sh event's command
+			// line, and in the file: neither may come out anywhere.
+			for _, secret := range []string{"hunter2xyz", "rotated9abc"} {
+				if strings.Contains(out, secret) {
+					t.Errorf("secret %q leaked into watch output", secret)
+				}
 			}
 			rawOut, rest, ok1 := strings.Cut(out, "\n=== merged\n")
 			mergedOut, errOut, ok2 := strings.Cut(rest, "\n=== stderr\n")
@@ -452,6 +461,7 @@ cat /tmp/raw.json; echo "=== $(echo merged)"; cat /tmp/watch.json; echo "=== $(e
 				Ops                  []string
 				Diff                 string
 				DiffNote             string `json:"diff_note"`
+				Redacted             bool
 			}
 			parse := func(text string) []ev {
 				var events []ev
@@ -553,6 +563,11 @@ cat /tmp/raw.json; echo "=== $(echo merged)"; cat /tmp/watch.json; echo "=== $(e
 				},
 				"hard link diffed as new": func(e ev) bool {
 					return e.Op == "link" && e.Path == "/etc/hyperion-linked" && e.Diff == "@@ -0,0 +1 @@\n+* * * * * root true\n"
+				},
+				// A password changed: the diff shows it changed, never what it is.
+				"rotated password redacted": func(e ev) bool {
+					return e.Path == "/etc/hyperion-app.conf" && e.Redacted &&
+						regexp.MustCompile(`^@@ -1,2 \+1,2 @@\n user = app\n-db_password = \[REDACTED:([0-9a-f]{6})\]\n\+db_password = \[REDACTED:([0-9a-f]{6})\]\n$`).MatchString(e.Diff)
 				},
 				// useradd rewrites /etc/shadow: reported, never shown.
 				"shadow change hidden": func(e ev) bool {

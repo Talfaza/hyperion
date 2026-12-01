@@ -24,6 +24,7 @@ fuzz:
 	go test ./internal/platform/ -run '^$$' -fuzz '^FuzzParseEnvFile$$'  -fuzztime $(FUZZTIME)
 	go test ./internal/checks/   -run '^$$' -fuzz '^FuzzParseSSHTime$$'  -fuzztime $(FUZZTIME)
 	go test ./internal/watch/    -run '^$$' -fuzz '^FuzzUnifiedDiff$$'   -fuzztime $(FUZZTIME)
+	go test ./internal/watch/    -run '^$$' -fuzz '^FuzzRedact$$'        -fuzztime $(FUZZTIME)
 	go test ./internal/exceptions/ -run '^$$' -fuzz '^FuzzParse$$'       -fuzztime $(FUZZTIME)
 
 lint:

@@ -78,6 +78,8 @@ type Event struct {
 	// DiffNote says why there is no Diff (sensitive, binary, unchanged…),
 	// or warns that the Diff may include another process's change.
 	DiffNote string `json:"diff_note,omitempty"`
+	// Redacted is set when secrets were masked in Diff or Cmdline.
+	Redacted bool `json:"redacted,omitempty"`
 
 	// contended is set when two processes changed the path within the
 	// merge window. File content is read when a change is reported, so
@@ -217,12 +219,24 @@ func Run(ctx context.Context, opt Options, emit func(Event)) (Stats, error) {
 	if opt.Merge > 0 {
 		merger = NewMerger(opt.Merge, MergeHold, MergeLimit)
 	}
+	red, err := NewRedactor()
+	if err != nil {
+		return Stats{}, fmt.Errorf("redaction key: %w", err)
+	}
+	// Every event goes out through here: secrets never leave unmasked.
+	report := func(e Event) {
+		if base != nil {
+			base.Describe(&e)
+		}
+		var r1, r2 bool
+		e.Cmdline, r1 = red.Line(e.Cmdline)
+		e.Diff, r2 = red.Diff(e.Path, e.Diff)
+		e.Redacted = r1 || r2
+		emit(e)
+	}
 	emitAll := func(es []Event) {
 		for _, e := range es {
-			if base != nil {
-				base.Describe(&e)
-			}
-			emit(e)
+			report(e)
 		}
 	}
 	var lastDue time.Time
@@ -256,7 +270,7 @@ func Run(ctx context.Context, opt Options, emit func(Event)) (Stats, error) {
 			}
 			e.Cmdline = readCmdline(e.PID)
 			if merger == nil {
-				emit(e)
+				report(e)
 				continue
 			}
 			emitAll(merger.Add(e, time.Now()))

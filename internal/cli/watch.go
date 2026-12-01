@@ -34,7 +34,9 @@ func newWatchCmd() *cobra.Command {
 			"The events of one change (an editor's temp file, write and rename) are\n" +
 			"reported together once the file has been quiet for 200ms, with a diff\n" +
 			"of the file's content against what it was when watch started.\n" +
-			"Shadow files and private keys are never shown, only that they changed.\n" +
+			"Shadow files and private keys are never shown, only that they changed;\n" +
+			"secrets in other files and in command lines (password = …, tokens,\n" +
+			"user:pass@ in URLs) are shown as [REDACTED:…], a per-run keyed hash.\n" +
 			"Experimental. Uses observe-only eBPF programs; needs root and a kernel\n" +
 			"with BTF (5.10+; chmod/chown/truncate need 5.12+).",
 		Example: "  sudo hyperion-trace watch\n" +
