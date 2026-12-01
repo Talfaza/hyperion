@@ -53,6 +53,7 @@ const (
 	watchMapEvents      = "events"
 	watchMapWatched     = "watched"
 	watchProgOnFileOpen = "on_file_open"
+	watchProgOnLink     = "on_link"
 	watchProgOnRename   = "on_rename"
 	watchProgOnSetattr  = "on_setattr"
 	watchProgOnUnlink   = "on_unlink"
@@ -103,6 +104,7 @@ type watchSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type watchProgramSpecs struct {
 	OnFileOpen *ebpf.ProgramSpec `ebpf:"on_file_open"`
+	OnLink     *ebpf.ProgramSpec `ebpf:"on_link"`
 	OnRename   *ebpf.ProgramSpec `ebpf:"on_rename"`
 	OnSetattr  *ebpf.ProgramSpec `ebpf:"on_setattr"`
 	OnUnlink   *ebpf.ProgramSpec `ebpf:"on_unlink"`
@@ -171,6 +173,7 @@ type watchVariables struct {
 // It can be passed to loadWatchObjects or ebpf.CollectionSpec.LoadAndAssign.
 type watchPrograms struct {
 	OnFileOpen *ebpf.Program `ebpf:"on_file_open"`
+	OnLink     *ebpf.Program `ebpf:"on_link"`
 	OnRename   *ebpf.Program `ebpf:"on_rename"`
 	OnSetattr  *ebpf.Program `ebpf:"on_setattr"`
 	OnUnlink   *ebpf.Program `ebpf:"on_unlink"`
@@ -179,6 +182,7 @@ type watchPrograms struct {
 func (p *watchPrograms) Close() error {
 	return _WatchClose(
 		p.OnFileOpen,
+		p.OnLink,
 		p.OnRename,
 		p.OnSetattr,
 		p.OnUnlink,

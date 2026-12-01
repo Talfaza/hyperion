@@ -99,6 +99,20 @@ func TestDecodeOps(t *testing.T) {
 	if e, ok := decode(r, roots, boot); !ok || e.Path != "/etc/hosts" || e.From != "" {
 		t.Errorf("rename into watched: %+v %v", e, ok)
 	}
+	l := rawEvent(6)
+	l.Src, l.Dst = side(rootNone, "payload"), side(0, "job", "cron.d") // ln /var/tmp/payload /etc/cron.d/job
+	if e, ok := decode(l, roots, boot); !ok || e.Op != OpLink || e.Path != "/etc/cron.d/job" || e.From != "" {
+		t.Errorf("link into watched: %+v %v", e, ok)
+	}
+	l.Src = side(0, "shadow+")
+	if e, ok := decode(l, roots, boot); !ok || e.Op != OpLink || e.From != "/etc/shadow+" {
+		t.Errorf("link within watched: %+v %v", e, ok)
+	}
+	l.Src, l.Dst = side(0, "shadow"), side(rootNone, "copy") // ln /etc/shadow /var/tmp/copy
+	if _, ok := decode(l, roots, boot); ok {
+		t.Error("a link whose new name is not watched must not be reported")
+	}
+
 	r.Src, r.Dst = side(0, "hosts"), side(rootNone, "x") // mv /etc/hosts /tmp/x
 	if e, ok := decode(r, roots, boot); !ok || e.Op != OpDelete || e.Path != "/etc/hosts" {
 		t.Errorf("rename out of watched: %+v %v", e, ok)

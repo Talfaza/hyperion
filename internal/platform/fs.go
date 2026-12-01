@@ -55,6 +55,43 @@ func readFileSafe(path string) ([]byte, error) {
 	return data, nil
 }
 
+// ErrOverLimit is returned by ReadFileNoFollow for a file over the caller's
+// size cap.
+var ErrOverLimit = errors.New("file is over the size limit")
+
+// ReadFileNoFollow reads a regular file like readFileSafe, but refuses a
+// symlink at the final path component and takes its size cap from the
+// caller. size is the file's size, also when the read fails with
+// ErrOverLimit. watch uses it to snapshot files under operator-chosen
+// directories, where a symlink could point anywhere.
+func ReadFileNoFollow(path string, max int64) (data []byte, size int64, err error) {
+	// #nosec G304 -- path is under a watched root chosen by the operator;
+	// the open never follows a final symlink and the read is capped.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, 0, fmt.Errorf("%s: %w", path, ErrNotRegular)
+	}
+	if info.Size() > max {
+		return nil, info.Size(), fmt.Errorf("%s: %w", path, ErrOverLimit)
+	}
+	data, err = io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, 0, err
+	}
+	if int64(len(data)) > max { // grew since fstat
+		return nil, int64(len(data)), fmt.Errorf("%s: %w", path, ErrOverLimit)
+	}
+	return data, int64(len(data)), nil
+}
+
 var ErrUntrustedFile = errors.New("file is not safe to trust")
 
 // ReadTrustedFile reads a configuration file whose contents change the

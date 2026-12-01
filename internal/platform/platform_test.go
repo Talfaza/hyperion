@@ -57,6 +57,39 @@ func TestReadFileSafeSizeLimit(t *testing.T) {
 	}
 }
 
+func TestReadFileNoFollow(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "f")
+	if err := os.WriteFile(f, []byte("12345"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if data, size, err := ReadFileNoFollow(f, 5); err != nil || string(data) != "12345" || size != 5 {
+		t.Fatalf("at the limit: %q, %d, %v", data, size, err)
+	}
+	if data, size, err := ReadFileNoFollow(f, 4); !errors.Is(err, ErrOverLimit) || data != nil || size != 5 {
+		t.Fatalf("over the limit: %q, %d, %v; want nil, 5, ErrOverLimit", data, size, err)
+	}
+
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(f, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ReadFileNoFollow(link, 100); !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("symlink: want ELOOP, got %v", err)
+	}
+
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ReadFileNoFollow(fifo, 100); !errors.Is(err, ErrNotRegular) {
+		t.Fatalf("fifo: want ErrNotRegular, got %v", err)
+	}
+	if _, _, err := ReadFileNoFollow(dir, 100); !errors.Is(err, ErrNotRegular) {
+		t.Fatalf("directory: want ErrNotRegular, got %v", err)
+	}
+}
+
 func TestHostPathCannotEscapeRoot(t *testing.T) {
 	root := t.TempDir()
 	h := &Host{Root: root}

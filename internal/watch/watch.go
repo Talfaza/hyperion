@@ -43,6 +43,7 @@ const (
 	OpChmod  Op = "chmod"
 	OpChown  Op = "chown"
 	OpTrunc  Op = "truncate"
+	OpLink   Op = "link" // hard link: an existing file got a new name
 )
 
 // Event is one observed operation, attributed at the moment it happened.
@@ -50,8 +51,9 @@ type Event struct {
 	Time time.Time `json:"time"`
 	Op   Op        `json:"op"`
 	Path string    `json:"path"`
-	// From is the old path of a rename. It is "" when the file came from
-	// outside the watched directories (e.g. `mv /tmp/x /etc/x`).
+	// From is the old path of a rename, or the existing name of a hard
+	// link. It is "" when the file came from outside the watched
+	// directories (e.g. `mv /tmp/x /etc/x`).
 	From string `json:"from,omitempty"`
 	// Mode, UID and GID are set for chmod and chown.
 	Mode *uint32 `json:"mode,omitempty"`
@@ -67,6 +69,20 @@ type Event struct {
 	// Cmdline is read from /proc after the event, best effort: it is empty
 	// when the process exited first.
 	Cmdline string `json:"cmdline,omitempty"`
+	// Ops lists every operation merged into this change, in order (e.g.
+	// create, write, rename for `sed -i`). Empty when merging is off.
+	Ops []Op `json:"ops,omitempty"`
+	// Diff is the change to the file's content in unified diff format,
+	// against the content seen when watch started or at the last change.
+	Diff string `json:"diff,omitempty"`
+	// DiffNote says why there is no Diff (sensitive, binary, unchanged…),
+	// or warns that the Diff may include another process's change.
+	DiffNote string `json:"diff_note,omitempty"`
+
+	// contended is set when two processes changed the path within the
+	// merge window. File content is read when a change is reported, so
+	// their edits may show up in the wrong one's diff.
+	contended bool
 }
 
 const (
@@ -90,7 +106,17 @@ type Options struct {
 	// Ready, if set, is called once every hook is attached: changes made
 	// after it returns are reported.
 	Ready func()
+	// Merge folds the events of one change into one Event, reported once
+	// the path has been quiet this long (see Merger). Zero reports every
+	// event as it happens.
+	Merge time.Duration
+	// Diff adds the content change to each event (Event.Diff). It needs
+	// Merge: an editor's temp file and rename must be one change to diff.
+	Diff bool
 }
+
+// mergeTick is how often held changes are checked when nothing arrives.
+const mergeTick = 50 * time.Millisecond
 
 // Stats summarizes a run.
 type Stats struct {
@@ -149,7 +175,7 @@ func Run(ctx context.Context, opt Options, emit func(Event)) (Stats, error) {
 		}
 	}
 
-	progs := []*ebpf.Program{objs.OnFileOpen, objs.OnRename, objs.OnUnlink}
+	progs := []*ebpf.Program{objs.OnFileOpen, objs.OnRename, objs.OnUnlink, objs.OnLink}
 	if setattr {
 		progs = append(progs, objs.OnSetattr)
 	}
@@ -166,6 +192,12 @@ func Run(ctx context.Context, opt Options, emit func(Event)) (Stats, error) {
 		return Stats{}, fmt.Errorf("open ring buffer: %w", err)
 	}
 	defer rd.Close()
+	// The snapshot is taken with the hooks attached, so a change made
+	// while it runs is still reported (and diffed against what was read).
+	var base *Baseline
+	if opt.Diff && opt.Merge > 0 {
+		base = Snapshot(roots, DefaultLimits, func(msg string) { warn(msg) })
+	}
 	if opt.Ready != nil {
 		opt.Ready()
 	}
@@ -181,26 +213,59 @@ func Run(ctx context.Context, opt Options, emit func(Event)) (Stats, error) {
 	}
 	bootOffset := time.Now().Add(-time.Duration(ts.Nano()))
 
-	for {
-		rec, err := rd.Read()
-		if errors.Is(err, ringbuf.ErrClosed) {
-			break
-		}
-		if err != nil {
-			return stats(&objs), fmt.Errorf("read ring buffer: %w", err)
-		}
-		var raw watchEvent
-		if err := binary.Read(bytes.NewReader(rec.RawSample), binary.NativeEndian, &raw); err != nil {
-			continue // malformed record: skip, never crash
-		}
-		e, ok := decode(raw, roots, bootOffset)
-		if !ok {
-			continue
-		}
-		e.Cmdline = readCmdline(e.PID)
-		emit(e)
+	var merger *Merger
+	if opt.Merge > 0 {
+		merger = NewMerger(opt.Merge, MergeHold, MergeLimit)
 	}
-	return stats(&objs), nil
+	emitAll := func(es []Event) {
+		for _, e := range es {
+			if base != nil {
+				base.Describe(&e)
+			}
+			emit(e)
+		}
+	}
+	var lastDue time.Time
+	for {
+		if merger != nil {
+			// Wake up to report held changes even when nothing arrives.
+			if merger.Pending() {
+				rd.SetDeadline(time.Now().Add(mergeTick))
+			} else {
+				rd.SetDeadline(time.Time{})
+			}
+		}
+		rec, err := rd.Read()
+		switch {
+		case errors.Is(err, ringbuf.ErrClosed):
+			if merger != nil {
+				emitAll(merger.Drain())
+			}
+			return stats(&objs), nil
+		case errors.Is(err, os.ErrDeadlineExceeded):
+		case err != nil:
+			return stats(&objs), fmt.Errorf("read ring buffer: %w", err)
+		default:
+			var raw watchEvent
+			if err := binary.Read(bytes.NewReader(rec.RawSample), binary.NativeEndian, &raw); err != nil {
+				continue // malformed record: skip, never crash
+			}
+			e, ok := decode(raw, roots, bootOffset)
+			if !ok {
+				continue
+			}
+			e.Cmdline = readCmdline(e.PID)
+			if merger == nil {
+				emit(e)
+				continue
+			}
+			emitAll(merger.Add(e, time.Now()))
+		}
+		if now := time.Now(); merger != nil && now.Sub(lastDue) >= mergeTick {
+			emitAll(merger.Due(now))
+			lastDue = now
+		}
+	}
 }
 
 const maxRoots = 64 // size of the kernel's "watched" map
@@ -317,6 +382,15 @@ func decode(raw watchEvent, roots []string, bootOffset time.Time) (Event, bool) 
 		return e, true
 	case 4:
 		e.Op = OpDelete
+	case 6:
+		if !dstOK {
+			return Event{}, false
+		}
+		e.Op, e.Path = OpLink, dst
+		if srcOK {
+			e.From = src
+		}
+		return e, true
 	case 5:
 		switch {
 		case raw.AttrValid&attrSize != 0:

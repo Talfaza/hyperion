@@ -94,6 +94,7 @@ enum op {
 	OP_RENAME = 3,
 	OP_DELETE = 4,
 	OP_ATTR = 5,
+	OP_LINK = 6,
 };
 
 struct side {
@@ -117,8 +118,8 @@ struct event {
 	__u32 attr_uid;
 	__u32 attr_gid;
 	__u8 comm[TASK_COMM_LEN];
-	struct side src; // the file (for a rename: the old name)
-	struct side dst; // rename only: the new name
+	struct side src; // the file (for a rename or link: the existing name)
+	struct side dst; // rename and link only: the new name
 };
 
 // Prevent bpf2go from dropping the type: userspace decodes this struct.
@@ -252,6 +253,24 @@ int BPF_PROG(on_rename, struct inode *old_dir, struct dentry *old_dentry,
 		bpf_ringbuf_discard(e, 0);
 		return 0;
 	}
+	finish(e);
+	return 0;
+}
+
+// A hard link gives an existing file a new name: `ln /var/tmp/x /etc/cron.d/x`
+// installs a file without opening or renaming anything. Reported when the
+// new name is under a watched directory.
+SEC("fentry/security_inode_link")
+int BPF_PROG(on_link, struct dentry *old_dentry, struct inode *dir, struct dentry *new_dentry)
+{
+	struct event *e = begin(OP_LINK);
+	if (!e)
+		return 0;
+	if (!resolve(new_dentry, &e->dst)) {
+		bpf_ringbuf_discard(e, 0);
+		return 0;
+	}
+	resolve(old_dentry, &e->src);
 	finish(e);
 	return 0;
 }

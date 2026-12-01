@@ -24,12 +24,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -400,36 +402,46 @@ func TestLibvirtWatch(t *testing.T) {
 			loginUID := strings.TrimSpace(uidOut)
 			kernel, _ := v.ssh("uname -r; findmnt -n -o SOURCE /boot || echo 'same fs as /'")
 
+			// Two watchers see the same activity: one raw (--no-merge), one
+			// merging the events of each change. The section markers are
+			// built at run time: the script's text is in events' cmdline.
 			out, err := v.ssh(`sudo sh -c '
 F=/etc/hyperion-watch-test
 /home/hyperion/hyperion-trace watch --format json --duration 30s > /tmp/watch.json 2> /tmp/watch.err &
 W=$!
-i=0; until grep -q "^ready" /tmp/watch.err; do i=$((i+1)); [ $i -gt 300 ] && break; sleep 0.1; done
+/home/hyperion/hyperion-trace watch --no-merge --format json --duration 30s > /tmp/raw.json 2> /tmp/raw.err &
+R=$!
+i=0; until grep -q "^ready" /tmp/watch.err && grep -q "^ready" /tmp/raw.err; do i=$((i+1)); [ $i -gt 300 ] && break; sleep 0.1; done
+s() { sleep 0.4; }
 echo hello >> $F
-echo again >> $F
-sed -i s/hello/world/ $F
-echo staged > /tmp/hyperion-staged && mv /tmp/hyperion-staged /etc/hyperion-moved
-chmod 600 $F
-chown nobody $F
-truncate -s 0 $F
-mkdir -p /etc/hyperion-sub/deep && echo x > /etc/hyperion-sub/deep/file
-touch /boot/hyperion-boot-test
+echo again >> $F; s
+sed -i s/hello/world/ $F; s
+echo staged > /tmp/hyperion-staged && mv /tmp/hyperion-staged /etc/hyperion-moved; s
+chmod 600 $F; s
+chown nobody $F; s
+truncate -s 0 $F; s
+mkdir -p /etc/hyperion-sub/deep && echo x > /etc/hyperion-sub/deep/file; s
+touch /boot/hyperion-boot-test; s
 cat /etc/hostname > /dev/null
 echo ignored > /tmp/hyperion-not-watched
-rm $F /etc/hyperion-moved /boot/hyperion-boot-test
+useradd -M -s /sbin/nologin hyperionx; s
+userdel hyperionx; s
+sh -c "echo one > /etc/hyperion-race"; sh -c "echo two >> /etc/hyperion-race"; s
+echo "* * * * * root true" > /var/tmp/hyperion-payload && ln /var/tmp/hyperion-payload /etc/hyperion-linked; s
+rm $F /etc/hyperion-moved /boot/hyperion-boot-test /etc/hyperion-race /etc/hyperion-linked /var/tmp/hyperion-payload
 rm -r /etc/hyperion-sub
-sleep 1; kill -INT $W; wait $W
-cat /tmp/watch.json; echo "=== stderr"; cat /tmp/watch.err'`)
+sleep 1; kill -INT $W $R; wait $W $R
+cat /tmp/raw.json; echo "=== $(echo merged)"; cat /tmp/watch.json; echo "=== $(echo stderr)"; cat /tmp/raw.err /tmp/watch.err'`)
 			if err != nil {
 				t.Fatalf("watch run: %v\n%s", err, out)
 			}
-			// The marker also appears inside events' cmdline (it is part of
-			// this script), so split at its last occurrence.
-			if i := strings.LastIndex(out, "=== stderr"); i >= 0 {
-				if errOut := strings.TrimSpace(out[i+len("=== stderr"):]); errOut != "" {
-					t.Logf("watch stderr: %s", errOut)
-				}
-				out = out[:i]
+			rawOut, rest, ok1 := strings.Cut(out, "\n=== merged\n")
+			mergedOut, errOut, ok2 := strings.Cut(rest, "\n=== stderr\n")
+			if !ok1 || !ok2 {
+				t.Fatalf("unexpected output:\n%s", out)
+			}
+			if errOut = strings.TrimSpace(errOut); errOut != "" {
+				t.Logf("watch stderr: %s", errOut)
 			}
 			type ev struct {
 				Op, Path, From, Comm string
@@ -437,21 +449,33 @@ cat /tmp/watch.json; echo "=== stderr"; cat /tmp/watch.err'`)
 				LoginUID             *uint32 `json:"login_uid"`
 				Mode                 *uint32
 				NewOwner             *uint32 `json:"new_uid"`
+				Ops                  []string
+				Diff                 string
+				DiffNote             string `json:"diff_note"`
 			}
-			var events []ev
-			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-				var e ev
-				if line != "" && json.Unmarshal([]byte(line), &e) == nil {
-					events = append(events, e)
+			parse := func(text string) []ev {
+				var events []ev
+				for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
+					var e ev
+					if line != "" && json.Unmarshal([]byte(line), &e) == nil {
+						events = append(events, e)
+					}
 				}
+				return events
 			}
-			t.Logf("%s (kernel %s): %d events", img.name, strings.ReplaceAll(strings.TrimSpace(kernel), "\n", ", /boot on "), len(events))
-			for _, e := range events {
-				t.Logf("  %-8s %-40s from=%-24q comm=%-8s euid=%d login=%v", e.Op, e.Path, e.From, e.Comm, e.EUID, deref(e.LoginUID))
+			raw, merged := parse(rawOut), parse(mergedOut)
+			t.Logf("%s (kernel %s): %d raw events, %d merged changes", img.name, strings.ReplaceAll(strings.TrimSpace(kernel), "\n", ", /boot on "), len(raw), len(merged))
+			for _, e := range merged {
+				t.Logf("  %-8s %-40s from=%-24q comm=%-8s euid=%d login=%v ops=%v diff=%q note=%q", e.Op, e.Path, e.From, e.Comm, e.EUID, deref(e.LoginUID), e.Ops, e.Diff, e.DiffNote)
 			}
 
+			for _, e := range raw {
+				if strings.Contains(e.Path, "shadow") || strings.Contains(e.From, "shadow") {
+					t.Logf("  raw: %-8s %-24s from=%q comm=%s", e.Op, e.Path, e.From, e.Comm)
+				}
+			}
 			const f = "/etc/hyperion-watch-test"
-			has := func(pred func(ev) bool) bool {
+			has := func(events []ev, pred func(ev) bool) bool {
 				for _, e := range events {
 					if pred(e) {
 						return true
@@ -459,37 +483,110 @@ cat /tmp/watch.json; echo "=== stderr"; cat /tmp/watch.err'`)
 				}
 				return false
 			}
-			want := map[string]func(ev) bool{
+			check := func(name string, events []ev, want map[string]func(ev) bool) {
+				for what, pred := range want {
+					if !has(events, pred) {
+						t.Errorf("%s: missing: %s", name, what)
+					}
+				}
+				for _, e := range events {
+					if !strings.HasPrefix(e.Path, "/etc/") && !strings.HasPrefix(e.Path, "/boot/") {
+						t.Errorf("%s: event outside watched paths: %s %s", name, e.Op, e.Path)
+					}
+					if e.Path == "/etc/hostname" {
+						t.Errorf("%s: a read of /etc/hostname was reported", name)
+					}
+					if e.Comm == "sh" && e.Path == f && (e.EUID != 0 || e.LoginUID == nil || fmt.Sprint(*e.LoginUID) != loginUID) {
+						t.Errorf("%s: attributed to euid %d login %v, want euid 0 login %s", name, e.EUID, deref(e.LoginUID), loginUID)
+					}
+				}
+			}
+			common := map[string]func(ev) bool{
+				"mv from /tmp":  func(e ev) bool { return e.Op == "rename" && e.Path == "/etc/hyperion-moved" && e.From == "" },
+				"chmod 600":     func(e ev) bool { return e.Op == "chmod" && e.Path == f && e.Mode != nil && *e.Mode == 0o600 },
+				"chown nobody":  func(e ev) bool { return e.Op == "chown" && e.Path == f && e.NewOwner != nil && *e.NewOwner == 65534 },
+				"nested create": func(e ev) bool { return e.Op == "create" && e.Path == "/etc/hyperion-sub/deep/file" },
+				"/boot create":  func(e ev) bool { return e.Op == "create" && e.Path == "/boot/hyperion-boot-test" },
+				// ln from outside the watched tree installs a file without
+				// opening or renaming anything.
+				"hard link in": func(e ev) bool { return e.Op == "link" && e.Path == "/etc/hyperion-linked" && e.From == "" },
+				"delete":       func(e ev) bool { return e.Op == "delete" && e.Path == f },
+			}
+			rawWant := map[string]func(ev) bool{
 				"create by echo":           func(e ev) bool { return e.Op == "create" && e.Path == f && e.Comm == "sh" },
 				"write by echo":            func(e ev) bool { return e.Op == "write" && e.Path == f && e.Comm == "sh" },
 				"sed -i renames onto file": func(e ev) bool { return e.Op == "rename" && e.Path == f && strings.HasPrefix(e.From, "/etc/sed") },
-				"mv from /tmp":             func(e ev) bool { return e.Op == "rename" && e.Path == "/etc/hyperion-moved" && e.From == "" },
-				"chmod 600":                func(e ev) bool { return e.Op == "chmod" && e.Path == f && e.Mode != nil && *e.Mode == 0o600 },
-				"chown nobody":             func(e ev) bool { return e.Op == "chown" && e.Path == f && e.NewOwner != nil && *e.NewOwner == 65534 },
 				"truncate":                 func(e ev) bool { return e.Op == "truncate" && e.Path == f },
-				"nested create":            func(e ev) bool { return e.Op == "create" && e.Path == "/etc/hyperion-sub/deep/file" },
-				"/boot create":             func(e ev) bool { return e.Op == "create" && e.Path == "/boot/hyperion-boot-test" },
-				"delete":                   func(e ev) bool { return e.Op == "delete" && e.Path == f },
 			}
-			for name, pred := range want {
-				if !has(pred) {
-					t.Errorf("missing: %s", name)
+			mergedWant := map[string]func(ev) bool{
+				// Both appends come from the same shell: one change.
+				"echo create + write": func(e ev) bool {
+					return e.Op == "create" && e.Path == f && e.Comm == "sh" && slices.Equal(e.Ops, []string{"create", "write"})
+				},
+				// truncate(1) opens for writing, then truncates: the same pair as
+				// a shell's "> file", so the change is a write.
+				"truncate as write": func(e ev) bool {
+					return e.Op == "write" && e.Path == f && e.Comm == "truncate" && slices.Contains(e.Ops, "truncate")
+				},
+				// sed's temp file, write and rename: one write, temp name gone,
+				// diffed against the content the shell wrote.
+				"sed -i as one write with its diff": func(e ev) bool {
+					return e.Op == "write" && e.Path == f && e.Comm == "sed" && e.From == "" &&
+						slices.Contains(e.Ops, "create") && slices.Contains(e.Ops, "rename") &&
+						e.Diff == "@@ -1,2 +1,2 @@\n-hello\n+world\n again\n"
+				},
+				"new file diffed against nothing": func(e ev) bool {
+					return e.Op == "create" && e.Path == f && e.Diff == "@@ -0,0 +1,2 @@\n+hello\n+again\n"
+				},
+				"mv from /tmp diffed as new": func(e ev) bool {
+					return e.Op == "rename" && e.Path == "/etc/hyperion-moved" && e.Diff == "@@ -0,0 +1 @@\n+staged\n"
+				},
+				"delete shows the last content": func(e ev) bool {
+					return e.Op == "delete" && e.Path == "/etc/hyperion-moved" && e.Diff == "@@ -1 +0,0 @@\n-staged\n"
+				},
+				"truncate diff": func(e ev) bool {
+					return e.Comm == "truncate" && e.Path == f && e.Diff == "@@ -1,2 +0,0 @@\n-world\n-again\n"
+				},
+				// Two processes within the merge window: flagged, not blamed.
+				"race flagged": func(e ev) bool {
+					return e.Path == "/etc/hyperion-race" && e.DiffNote == "another process changed the file at the same time: this diff may include its change"
+				},
+				"hard link diffed as new": func(e ev) bool {
+					return e.Op == "link" && e.Path == "/etc/hyperion-linked" && e.Diff == "@@ -0,0 +1 @@\n+* * * * * root true\n"
+				},
+				// useradd rewrites /etc/shadow: reported, never shown.
+				"shadow change hidden": func(e ev) bool {
+					return e.Path == "/etc/shadow" && e.Diff == "" && e.DiffNote == "content changed (sensitive file, not shown)"
+				},
+			}
+			maps.Copy(rawWant, common)
+			maps.Copy(mergedWant, common)
+			check("raw", raw, rawWant)
+			check("merged", merged, mergedWant)
+			for _, e := range merged {
+				if strings.HasPrefix(e.Path, "/etc/sed") {
+					t.Errorf("merged: sed's temp file reported on its own: %s %s", e.Op, e.Path)
+				}
+				// Crypt hashes ($y$ yescrypt, $6$ sha512, …) after a field
+				// separator: none may leak through a diff. /etc/passwd and
+				// /etc/group diffs are fine, they hold no secrets.
+				if passwordHash.MatchString(e.Diff) {
+					t.Errorf("merged: password hash in a diff of %s", e.Path)
 				}
 			}
-			for _, e := range events {
-				if !strings.HasPrefix(e.Path, "/etc/") && !strings.HasPrefix(e.Path, "/boot/") {
-					t.Errorf("event outside watched paths: %s %s", e.Op, e.Path)
+			for _, e := range raw {
+				if e.Diff != "" || e.DiffNote != "" {
+					t.Errorf("raw: --no-merge must not diff (%s %s)", e.Op, e.Path)
 				}
-				if e.Path == "/etc/hostname" {
-					t.Error("a read of /etc/hostname was reported")
-				}
-				if e.Comm == "sh" && e.Path == f && (e.EUID != 0 || e.LoginUID == nil || fmt.Sprint(*e.LoginUID) != loginUID) {
-					t.Errorf("attributed to euid %d login %v, want euid 0 login %s", e.EUID, deref(e.LoginUID), loginUID)
-				}
+			}
+			if len(raw) > 0 && len(merged) >= len(raw) {
+				t.Errorf("merging did not reduce %d raw events (got %d)", len(raw), len(merged))
 			}
 		})
 	}
 }
+
+var passwordHash = regexp.MustCompile(`:\$[0-9a-z]+\$`)
 
 func deref(p *uint32) any {
 	if p == nil {
