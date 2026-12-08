@@ -95,6 +95,13 @@ LoginGraceTime 60
 EOF
 chmod 600 /etc/ssh/sshd_config
 ssh-keygen -A
+# OpenSSH's new default host key type (ECDSA P-384), offered first. With any
+# HostKey line sshd loads only the listed keys: keep Ed25519 for older clients.
+[ -f /etc/ssh/ssh_host_ecdsa384_key ] || ssh-keygen -q -t ecdsa -b 384 -N '' -f /etc/ssh/ssh_host_ecdsa384_key
+cat >> /etc/ssh/sshd_config.d/00-hyperion-hardening.conf <<'EOF'
+HostKey /etc/ssh/ssh_host_ecdsa384_key
+HostKey /etc/ssh/ssh_host_ed25519_key
+EOF
 sshd -t
 
 # ---- Accounts (A.8.2) -------------------------------------------------------

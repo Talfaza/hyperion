@@ -286,8 +286,12 @@ scan badkex
 	})
 	t.Run("no host keys falls back to files", func(t *testing.T) {
 		for _, f := range scenarios["nokeys"].Findings {
-			if f.Status != "pass" || !strings.Contains(f.Detail, "no host keys yet") {
-				t.Errorf("%s: %s (%s), want pass with the host-key note", f.ID, f.Status, f.Detail)
+			want := "pass"
+			if f.ID == "SSH-015" || f.ID == "SSH-016" {
+				want = "skip" // the host key checks have no keys to judge
+			}
+			if f.Status != want || !strings.Contains(f.Detail, "no host keys yet") {
+				t.Errorf("%s: %s (%s), want %s with the host-key note", f.ID, f.Status, f.Detail, want)
 			}
 		}
 	})

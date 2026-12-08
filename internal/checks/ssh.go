@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -44,6 +45,11 @@ type sshdSettings struct {
 	// noHostKeys means sshd has never generated its host keys (it does so on
 	// first start), so `sshd -T` refused to run and values come from the files.
 	noHostKeys bool
+	// hostKeys are the private host key paths sshd loads. HostKey is the one
+	// setting that repeats, so it is kept apart from values.
+	hostKeys []string
+	// host reads the host keys' public halves; set once by loadSSHD.
+	host *platform.Host
 }
 
 // sshdMatchBlock is one "Match <criteria>" section and the settings it
@@ -148,7 +154,7 @@ func loadSSHD(ctx context.Context, h *platform.Host) (*sshdSettings, error) {
 		// distro crypto policies and compiled-in defaults.
 		res, runErr := h.Run.Run(ctx, "sshd", "-T")
 		if runErr == nil && res.ExitCode == 0 && len(res.Stdout) > 0 {
-			s := &sshdSettings{values: parseSSHDTest(res.Stdout), fromSSHD: true}
+			s := &sshdSettings{values: parseSSHDTest(res.Stdout), fromSSHD: true, hostKeys: parseSSHDHostKeys(res.Stdout), host: h}
 			cfg, err := parseSSHDConfig(h)
 			switch {
 			case isNotExist(err):
@@ -190,7 +196,7 @@ func loadSSHD(ctx context.Context, h *platform.Host) (*sshdSettings, error) {
 				cfg.global[k] = def
 			}
 		}
-		return &sshdSettings{values: cfg.global, matches: cfg.matches, noHostKeys: noHostKeys}, nil
+		return &sshdSettings{values: cfg.global, matches: cfg.matches, noHostKeys: noHostKeys, hostKeys: fallbackHostKeys(h, cfg), host: h}, nil
 	})
 	if err != nil {
 		return nil, err
@@ -221,6 +227,35 @@ func parseSSHDTest(out []byte) map[string]string {
 		}
 	}
 	return values
+}
+
+// parseSSHDHostKeys returns every "hostkey" line of `sshd -T`.
+func parseSSHDHostKeys(out []byte) []string {
+	var keys []string
+	for _, line := range strings.Split(string(out), "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if ok && strings.EqualFold(k, "hostkey") && strings.TrimSpace(v) != "" {
+			keys = append(keys, strings.TrimSpace(v))
+		}
+	}
+	return keys
+}
+
+// fallbackHostKeys approximates sshd's host keys when `sshd -T` can't run:
+// the first configured HostKey (the file parser keeps one value per
+// setting) plus the keys sshd loads by default.
+func fallbackHostKeys(h *platform.Host, cfg *sshdConfig) []string {
+	var keys []string
+	if k, ok := cfg.global["hostkey"]; ok {
+		keys = append(keys, k)
+	}
+	defaults, _ := h.Glob("/etc/ssh/ssh_host_*_key")
+	for _, k := range defaults {
+		if !slices.Contains(keys, k) {
+			keys = append(keys, k)
+		}
+	}
+	return keys
 }
 
 const maxIncludeDepth = 16
