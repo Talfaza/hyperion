@@ -42,7 +42,7 @@ func parsePublicKey(line string) (typ string, bits int, err error) {
 			return nil, false
 		}
 		n := binary.BigEndian.Uint32(blob)
-		if uint64(n) > uint64(len(blob)-4) {
+		if int64(n) > int64(len(blob))-4 { // widening only: no overflow
 			return nil, false
 		}
 		v := blob[4 : 4+n]
