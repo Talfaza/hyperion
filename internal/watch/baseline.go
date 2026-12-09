@@ -49,8 +49,12 @@ const (
 type Entry struct {
 	Kind    Kind
 	Size    int64
-	Hash    [sha256.Size]byte // zero for KindTooLarge
-	Content []byte            // set for KindText only
+	Hash    [sha256.Size]byte // keyed (Redactor.Sum); zero for KindTooLarge
+	Content []byte            // set for KindText only, secrets masked
+	// Mode, UID and GID are the file's permission bits and owner, so a
+	// chmod or chown made while watch was stopped is caught too.
+	Mode     uint32
+	UID, GID uint32
 }
 
 // Baseline holds the last known content of the files under the watched
@@ -58,6 +62,9 @@ type Entry struct {
 // concurrent use.
 type Baseline struct {
 	lim Limits
+	// red hashes content (keyed) and masks secrets before anything is kept:
+	// the baseline never holds a password, in memory or on disk.
+	red *Redactor
 
 	mu    sync.Mutex
 	files map[string]Entry
@@ -71,8 +78,8 @@ type Baseline struct {
 // other filesystems mounted below a root are skipped, and unreadable files
 // are skipped with a warning. Snapshot never fails: an incomplete baseline
 // only means fewer diffs.
-func Snapshot(roots []string, lim Limits, warn func(string)) *Baseline {
-	b := &Baseline{lim: lim, files: map[string]Entry{}, complete: true}
+func Snapshot(roots []string, lim Limits, red *Redactor, warn func(string)) *Baseline {
+	b := &Baseline{lim: lim, red: red, files: map[string]Entry{}, complete: true}
 	report := warn
 	warn = func(msg string) {
 		b.complete = false
@@ -170,21 +177,28 @@ func (b *Baseline) Forget(path string) {
 // read loads one file through platform.ReadFileNoFollow: no symlink is
 // followed, a FIFO never blocks, and at most MaxFileSize bytes are read.
 func (b *Baseline) read(path string) (Entry, error) {
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		return Entry{}, err
+	}
+	attrs := Entry{Mode: st.Mode & 0o7777, UID: st.Uid, GID: st.Gid}
 	data, size, err := platform.ReadFileNoFollow(path, b.lim.MaxFileSize)
 	if errors.Is(err, platform.ErrOverLimit) {
-		return Entry{Kind: KindTooLarge, Size: size}, nil
+		attrs.Kind, attrs.Size = KindTooLarge, size
+		return attrs, nil
 	}
 	if err != nil {
 		return Entry{}, err
 	}
-	e := Entry{Kind: KindText, Size: int64(len(data)), Hash: sha256.Sum256(data)}
+	e := attrs
+	e.Kind, e.Size, e.Hash = KindText, int64(len(data)), b.red.Sum(data)
 	switch {
 	case Sensitive(path) || hasPrivateKey(data):
 		e.Kind = KindSensitive
 	case isBinary(data):
 		e.Kind = KindBinary
 	default:
-		e.Content = data
+		e.Content = b.red.Text(path, data)
 	}
 	return e, nil
 }
@@ -256,8 +270,6 @@ const (
 	NoteContended  = "another process changed the file at the same time: this diff may include its change"
 )
 
-var emptyText = Entry{Kind: KindText, Hash: sha256.Sum256(nil), Content: []byte{}}
-
 // Describe sets e.Diff, or e.DiffNote when there is no text diff, for a
 // merged change, and brings the baseline up to date with it.
 func (b *Baseline) Describe(e *Event) {
@@ -311,7 +323,7 @@ func (b *Baseline) Describe(e *Event) {
 			e.DiffNote = NoteNoBaseline
 			return
 		}
-		prev = emptyText
+		prev = Entry{Kind: KindText, Hash: b.red.Sum(nil), Content: []byte{}}
 	}
 	e.Diff, e.DiffNote = compare(prev, cur)
 	if e.contended && (e.Diff != "" || e.DiffNote == NoteUnchanged) {

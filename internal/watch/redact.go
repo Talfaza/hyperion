@@ -1,10 +1,12 @@
 package watch
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -131,22 +133,68 @@ func plainlyNotSecret(v string) bool {
 	return false
 }
 
-// Redactor masks secrets with a per-run key.
+// Redactor masks secrets, and hashes file content, with a secret key.
 type Redactor struct{ key []byte }
 
-// NewRedactor returns a Redactor with a fresh random key.
+// RedactionKeySize is the size of a Redactor's key.
+const RedactionKeySize = 32
+
+// NewRedactor returns a Redactor with a fresh random key: tags can't be
+// compared across runs.
 func NewRedactor() (*Redactor, error) {
-	key := make([]byte, 32)
+	key := make([]byte, RedactionKeySize)
 	if _, err := rand.Read(key); err != nil {
 		return nil, err
 	}
 	return &Redactor{key: key}, nil
 }
 
-func (r *Redactor) tag(secret string) string {
+// NewRedactorWithKey uses a saved key (--state-dir), so tags and hashes in a
+// saved baseline stay comparable after a restart.
+func NewRedactorWithKey(key []byte) (*Redactor, error) {
+	if len(key) != RedactionKeySize {
+		return nil, fmt.Errorf("redaction key is %d bytes, want %d", len(key), RedactionKeySize)
+	}
+	return &Redactor{key: bytes.Clone(key)}, nil
+}
+
+// mac is HMAC-SHA256 over a domain label and data, so a tag can never equal
+// a file hash.
+func (r *Redactor) mac(domain string, data []byte) [sha256.Size]byte {
 	m := hmac.New(sha256.New, r.key)
-	m.Write([]byte(secret))
-	return "[REDACTED:" + hex.EncodeToString(m.Sum(nil))[:6] + "]"
+	m.Write([]byte(domain))
+	m.Write([]byte{0})
+	m.Write(data)
+	var out [sha256.Size]byte
+	copy(out[:], m.Sum(nil))
+	return out
+}
+
+func (r *Redactor) tag(secret string) string {
+	sum := r.mac("tag", []byte(secret))
+	return "[REDACTED:" + hex.EncodeToString(sum[:3]) + "]"
+}
+
+// Sum is a keyed hash of file content: it tells whether a file changed,
+// and unlike a plain SHA-256 it can't be used to guess a small secret file
+// offline from a saved baseline.
+func (r *Redactor) Sum(data []byte) [sha256.Size]byte { return r.mac("file", data) }
+
+// Text masks the secrets in a whole file of path, line by line.
+func (r *Redactor) Text(path string, data []byte) []byte {
+	tokenOnly := noSecretFile(path)
+	lines := bytes.SplitAfter(data, []byte("\n"))
+	var out bytes.Buffer
+	out.Grow(len(data))
+	for _, l := range lines {
+		body, nl := bytes.CutSuffix(l, []byte("\n"))
+		masked, _ := r.line(string(body), tokenOnly)
+		out.WriteString(masked)
+		if nl {
+			out.WriteByte('\n')
+		}
+	}
+	return out.Bytes()
 }
 
 // Line masks the secrets in one line of text.

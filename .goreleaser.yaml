@@ -44,14 +44,26 @@ nfpms:
     homepage: https://github.com/Talfaza/hyperion
     maintainer: Talfaza <charifyahia4@gmail.com>
     description: |-
-      Read-only Linux security posture scanner for ISO/IEC 27001:2022.
-      Audits a host against the Hyperion hardening baseline (55 checks)
-      and prints a 0-100 score with a fix for every finding.
+      Linux security auditing for ISO/IEC 27001:2022.
+      scan: audits a host against the Hyperion hardening baseline (57 checks)
+      and prints a 0-100 score with a fix for every finding (read-only).
+      watch: reports changes to configuration files live, with who made them
+      and a diff (secrets masked); hyperion-watch.service, installed disabled.
     license: Apache-2.0
     section: admin
     formats: [deb, rpm]
     bindir: /usr/bin
+    scripts:
+      postinstall: packaging/scripts/postinstall.sh
+      preremove: packaging/scripts/preremove.sh
+      postremove: packaging/scripts/postremove.sh
     contents:
+      # watch as a service: installed disabled (systemctl enable --now
+      # hyperion-watch). Its state directory is created by systemd.
+      - src: packaging/systemd/hyperion-watch.service
+        dst: /usr/lib/systemd/system/hyperion-watch.service
+        file_info:
+          mode: 0644
       # Where the exceptions file lives: root-owned and not writable by
       # others, as the scanner requires.
       - dst: /etc/hyperion

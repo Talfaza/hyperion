@@ -43,7 +43,7 @@ func TestSnapshot(t *testing.T) {
 	lim := DefaultLimits
 	lim.MaxFileSize = 256
 	var warnings []string
-	b := Snapshot([]string{root}, lim, func(s string) { warnings = append(warnings, s) })
+	b := Snapshot([]string{root}, lim, testRedactor(t), func(s string) { warnings = append(warnings, s) })
 	if len(warnings) != 0 {
 		t.Errorf("unexpected warnings: %q", warnings)
 	}
@@ -88,7 +88,7 @@ func TestSnapshot(t *testing.T) {
 func TestSnapshotSensitiveKeepsNoBytes(t *testing.T) {
 	root := t.TempDir()
 	write(t, root+"/shadow", "root:$6$supersecret:19000::::::\n")
-	b := Snapshot([]string{root}, DefaultLimits, nil)
+	b := Snapshot([]string{root}, DefaultLimits, testRedactor(t), nil)
 	e, _ := b.Lookup(root + "/shadow")
 	if e.Content != nil || e.Hash == ([32]byte{}) || e.Size == 0 {
 		t.Fatalf("shadow entry = %+v, want hash and size only", e)
@@ -107,7 +107,7 @@ func TestSnapshotSensitiveKeepsNoBytes(t *testing.T) {
 func TestRefreshAndForget(t *testing.T) {
 	root := t.TempDir()
 	write(t, root+"/a.conf", "one\n")
-	b := Snapshot([]string{root}, DefaultLimits, nil)
+	b := Snapshot([]string{root}, DefaultLimits, testRedactor(t), nil)
 
 	write(t, root+"/a.conf", "two\n")
 	prev, _, err := b.Refresh(root + "/a.conf")
@@ -168,7 +168,7 @@ func TestLimits(t *testing.T) {
 	t.Run("total", func(t *testing.T) {
 		lim := DefaultLimits
 		lim.MaxTotal = 25 // two files fit
-		b := Snapshot([]string{root}, lim, nil)
+		b := Snapshot([]string{root}, lim, testRedactor(t), nil)
 		text, over := 0, 0
 		for _, n := range []string{"a", "b", "c", "d"} {
 			e, _ := b.Lookup(root + "/" + n)
@@ -191,7 +191,7 @@ func TestLimits(t *testing.T) {
 		lim := DefaultLimits
 		lim.MaxFiles = 3
 		var warnings []string
-		b := Snapshot([]string{root}, lim, func(s string) { warnings = append(warnings, s) })
+		b := Snapshot([]string{root}, lim, testRedactor(t), func(s string) { warnings = append(warnings, s) })
 		if len(b.files) != 3 || len(warnings) != 1 {
 			t.Errorf("tracked %d files with warnings %q, want 3 and one warning", len(b.files), warnings)
 		}
@@ -207,7 +207,7 @@ func TestLimits(t *testing.T) {
 		write(t, deep+"/1/2/3/g", "too deep\n")
 		lim := DefaultLimits
 		lim.MaxDepth = 3
-		b := Snapshot([]string{deep}, lim, nil)
+		b := Snapshot([]string{deep}, lim, testRedactor(t), nil)
 		if _, ok := b.Lookup(deep + "/1/2/f"); !ok {
 			t.Error("depth-3 file missing")
 		}
@@ -269,7 +269,7 @@ func TestDescribe(t *testing.T) {
 	write(t, root+"/shadow", "root:$6$a:1::::::\n")
 	write(t, root+"/blob", "a\x00b")
 	write(t, root+"/old.conf", "kept\n")
-	b := Snapshot([]string{root}, DefaultLimits, nil)
+	b := Snapshot([]string{root}, DefaultLimits, testRedactor(t), nil)
 
 	// An atomic save (sed -i): the target's old content against the new.
 	write(t, cfg, "Port 22\nPasswordAuthentication yes\n")
@@ -332,7 +332,7 @@ func TestDescribe(t *testing.T) {
 // never shown as entirely new.
 func TestDescribeNoBaseline(t *testing.T) {
 	root := t.TempDir()
-	b := Snapshot([]string{root}, DefaultLimits, nil)
+	b := Snapshot([]string{root}, DefaultLimits, testRedactor(t), nil)
 	write(t, root+"/late", "x\n")
 	if e := describeAfter(t, b, Event{Op: OpWrite, Path: root + "/late"}); e.Diff != "" || e.DiffNote != NoteNoBaseline {
 		t.Errorf("write without baseline: diff %q note %q", e.Diff, e.DiffNote)
@@ -348,7 +348,7 @@ func TestDescribeNoBaseline(t *testing.T) {
 func TestDescribeContended(t *testing.T) {
 	root := t.TempDir()
 	write(t, root+"/f", "a\n")
-	b := Snapshot([]string{root}, DefaultLimits, nil)
+	b := Snapshot([]string{root}, DefaultLimits, testRedactor(t), nil)
 	write(t, root+"/f", "b\n")
 	e := Event{Op: OpWrite, Path: root + "/f", contended: true}
 	if b.Describe(&e); e.Diff == "" || e.DiffNote != NoteContended {

@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Talfaza/hyperion/internal/platform"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
 	"github.com/cilium/ebpf/link"
@@ -44,6 +45,10 @@ const (
 	OpChown  Op = "chown"
 	OpTrunc  Op = "truncate"
 	OpLink   Op = "link" // hard link: an existing file got a new name
+	// OpSuppressed summarizes changes not shown because their process went
+	// over its rate limit: Path is the directory holding them all,
+	// Suppressed how many there were.
+	OpSuppressed Op = "suppressed"
 )
 
 // Event is one observed operation, attributed at the moment it happened.
@@ -80,6 +85,13 @@ type Event struct {
 	DiffNote string `json:"diff_note,omitempty"`
 	// Redacted is set when secrets were masked in Diff or Cmdline.
 	Redacted bool `json:"redacted,omitempty"`
+	// Suppressed is the number of changes an OpSuppressed event stands for.
+	Suppressed int `json:"suppressed,omitempty"`
+	// Offline marks a change made while watch was not running, found by
+	// comparing the saved baseline (--state-dir) with the files at start:
+	// it happened after NotBefore, and who made it is unknown.
+	Offline   bool      `json:"offline,omitempty"`
+	NotBefore time.Time `json:"not_before,omitzero"`
 
 	// contended is set when two processes changed the path within the
 	// merge window. File content is read when a change is reported, so
@@ -115,7 +127,18 @@ type Options struct {
 	// Diff adds the content change to each event (Event.Diff). It needs
 	// Merge: an editor's temp file and rename must be one change to diff.
 	Diff bool
+	// StateDir, if set, keeps the baseline across restarts (see state.go):
+	// changes made while watch was not running are reported at start
+	// (Event.Offline). It needs Diff. This is the only thing watch writes.
+	StateDir string
+	// RateLimit shows at most this many changes per process per RateWindow,
+	// then one summary (OpSuppressed). Changes to critical paths are
+	// always shown. Zero shows everything.
+	RateLimit int
 }
+
+// dropCheck is how often the kernel's dropped-event counter is read.
+const dropCheck = 10 * time.Second
 
 // mergeTick is how often held changes are checked when nothing arrives.
 const mergeTick = 50 * time.Millisecond
@@ -134,6 +157,9 @@ func Run(ctx context.Context, opt Options, emit func(Event)) (Stats, error) {
 	}
 	if os.Geteuid() != 0 {
 		return Stats{}, ErrNotPrivileged
+	}
+	if opt.StateDir != "" && !(opt.Diff && opt.Merge > 0) {
+		return Stats{}, errors.New("a state directory keeps the diff baseline: it needs diffs (and merging) on")
 	}
 	roots, keys, err := resolveRoots(opt.Paths, warn)
 	if err != nil {
@@ -194,12 +220,49 @@ func Run(ctx context.Context, opt Options, emit func(Event)) (Stats, error) {
 		return Stats{}, fmt.Errorf("open ring buffer: %w", err)
 	}
 	defer rd.Close()
+	// With a state directory the redaction key persists, so the saved
+	// baseline's tags and hashes still match after a restart.
+	var state *platform.StateDir
+	var red *Redactor
+	if opt.StateDir != "" {
+		if state, err = platform.OpenStateDir(opt.StateDir); err != nil {
+			return Stats{}, err
+		}
+		key, err := loadOrCreateKey(state)
+		if err != nil {
+			return Stats{}, fmt.Errorf("redaction key in %s: %w", state.Path(), err)
+		}
+		red, err = NewRedactorWithKey(key)
+		if err != nil {
+			return Stats{}, err
+		}
+	} else if red, err = NewRedactor(); err != nil {
+		return Stats{}, fmt.Errorf("redaction key: %w", err)
+	}
 	// The snapshot is taken with the hooks attached, so a change made
 	// while it runs is still reported (and diffed against what was read).
 	var base *Baseline
 	if opt.Diff && opt.Merge > 0 {
-		base = Snapshot(roots, DefaultLimits, func(msg string) { warn(msg) })
+		base = Snapshot(roots, DefaultLimits, red, func(msg string) { warn(msg) })
 	}
+	var offline []Event
+	if state != nil {
+		saved, err := loadSaved(state)
+		if err != nil {
+			// Never fatal: a damaged file is replaced by the next save.
+			warn(fmt.Sprintf("saved baseline ignored: %v", err))
+		}
+		offline = base.OfflineChanges(saved, roots, time.Now())
+	}
+	saveState := func() {
+		if state == nil {
+			return
+		}
+		if err := base.Save(state, roots, time.Now()); err != nil {
+			warn(fmt.Sprintf("saving the baseline to %s: %v", state.Path(), err))
+		}
+	}
+	saveState()
 	if opt.Ready != nil {
 		opt.Ready()
 	}
@@ -219,35 +282,62 @@ func Run(ctx context.Context, opt Options, emit func(Event)) (Stats, error) {
 	if opt.Merge > 0 {
 		merger = NewMerger(opt.Merge, MergeHold, MergeLimit)
 	}
-	red, err := NewRedactor()
-	if err != nil {
-		return Stats{}, fmt.Errorf("redaction key: %w", err)
+	var limiter *Limiter
+	if opt.RateLimit > 0 {
+		limiter = NewLimiter(opt.RateLimit, RateWindow)
 	}
 	// Every event goes out through here: secrets never leave unmasked.
-	report := func(e Event) {
-		if base != nil {
-			base.Describe(&e)
-		}
+	send := func(e Event) {
 		var r1, r2 bool
 		e.Cmdline, r1 = red.Line(e.Cmdline)
 		e.Diff, r2 = red.Diff(e.Path, e.Diff)
 		e.Redacted = r1 || r2
 		emit(e)
 	}
+	sendAll := func(es []Event) {
+		for _, e := range es {
+			send(e)
+		}
+	}
+	dirty := false
+	// show applies the rate limit to a described change and sends it.
+	show := func(e Event) {
+		if limiter != nil {
+			ok, summaries := limiter.Allow(e, time.Now())
+			sendAll(summaries)
+			if !ok {
+				return
+			}
+		}
+		send(e)
+	}
+	report := func(e Event) {
+		// The baseline follows every change, shown or not, so later diffs
+		// stay right.
+		if base != nil {
+			base.Describe(&e)
+			dirty = true
+		}
+		show(e)
+	}
+	for _, e := range offline {
+		show(e)
+	}
 	emitAll := func(es []Event) {
 		for _, e := range es {
 			report(e)
 		}
 	}
-	var lastDue time.Time
+	lastSave := time.Now()
+	var lastDue, lastDropCheck time.Time
+	var dropped uint64
 	for {
-		if merger != nil {
-			// Wake up to report held changes even when nothing arrives.
-			if merger.Pending() {
-				rd.SetDeadline(time.Now().Add(mergeTick))
-			} else {
-				rd.SetDeadline(time.Time{})
-			}
+		// Wake up to report held changes and summaries even when nothing
+		// arrives.
+		if (merger != nil && merger.Pending()) || (limiter != nil && limiter.Pending()) {
+			rd.SetDeadline(time.Now().Add(mergeTick))
+		} else {
+			rd.SetDeadline(time.Time{})
 		}
 		rec, err := rd.Read()
 		switch {
@@ -255,6 +345,10 @@ func Run(ctx context.Context, opt Options, emit func(Event)) (Stats, error) {
 			if merger != nil {
 				emitAll(merger.Drain())
 			}
+			if limiter != nil {
+				sendAll(limiter.Drain())
+			}
+			saveState()
 			return stats(&objs), nil
 		case errors.Is(err, os.ErrDeadlineExceeded):
 		case err != nil:
@@ -275,9 +369,27 @@ func Run(ctx context.Context, opt Options, emit func(Event)) (Stats, error) {
 			}
 			emitAll(merger.Add(e, time.Now()))
 		}
-		if now := time.Now(); merger != nil && now.Sub(lastDue) >= mergeTick {
-			emitAll(merger.Due(now))
+		now := time.Now()
+		if now.Sub(lastDue) >= mergeTick {
+			if merger != nil {
+				emitAll(merger.Due(now))
+			}
+			if limiter != nil {
+				sendAll(limiter.Due(now))
+			}
 			lastDue = now
+		}
+		if dirty && now.Sub(lastSave) >= SaveEvery {
+			saveState()
+			dirty, lastSave = false, now
+		}
+		// Lost events are reported as they happen, not only at exit.
+		if now.Sub(lastDropCheck) >= dropCheck {
+			if n := stats(&objs).Dropped; n > dropped {
+				warn(fmt.Sprintf("%d events lost (kernel ring buffer full); the system is changing faster than watch can read", n-dropped))
+				dropped = n
+			}
+			lastDropCheck = now
 		}
 	}
 }

@@ -43,6 +43,23 @@ var forbiddenOSCalls = map[string]bool{
 // Files allowed to call os.OpenFile (and only with read-only flags).
 var openFileAllowed = map[string]bool{"internal/platform/fs.go": true}
 
+// stateFile is the one file that may write: watch's state directory
+// (--state-dir). It may create the directory, write files atomically and
+// clean up its own temp files, nothing else.
+const stateFile = "internal/platform/state.go"
+
+var stateCalls = map[string]bool{"Mkdir": true, "Rename": true, "Remove": true, "OpenFile": true}
+
+// unix/syscall functions that modify the filesystem or open files: the
+// same rules reach past package os.
+var forbiddenSyscalls = map[string]bool{
+	"Open": true, "Openat": true, "Openat2": true, "Creat": true, "Mkdir": true, "Mkdirat": true,
+	"Rename": true, "Renameat": true, "Renameat2": true, "Unlink": true, "Unlinkat": true, "Rmdir": true,
+	"Chmod": true, "Fchmod": true, "Fchmodat": true, "Chown": true, "Fchown": true, "Fchownat": true,
+	"Lchown": true, "Link": true, "Linkat": true, "Symlink": true, "Symlinkat": true, "Truncate": true,
+	"Ftruncate": true, "Mknod": true, "Mknodat": true, "Utimes": true, "UtimesNano": true,
+}
+
 func repoRoot(t *testing.T) string {
 	root, err := filepath.Abs("../..")
 	if err != nil {
@@ -108,10 +125,16 @@ func TestReadOnlyFilesystemAccess(t *testing.T) {
 				return true
 			}
 			pkg, ok := sel.X.(*ast.Ident)
+			if ok && (pkg.Name == "unix" || pkg.Name == "syscall") && forbiddenSyscalls[sel.Sel.Name] {
+				t.Errorf("%s calls %s.%s: the scanner must never modify the host", path, pkg.Name, sel.Sel.Name)
+				return true
+			}
 			if !ok || pkg.Name != "os" {
 				return true
 			}
 			switch {
+			case path == stateFile && stateCalls[sel.Sel.Name]:
+				// Audited: see internal/platform/state.go.
 			case forbiddenOSCalls[sel.Sel.Name]:
 				t.Errorf("%s calls os.%s: the scanner must never modify the host", path, sel.Sel.Name)
 			case sel.Sel.Name == "OpenFile":
@@ -191,5 +214,14 @@ func TestNoInvisibleCharactersInSource(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The exception must stay small: if state.go grows other filesystem
+// calls, they fail the tests above; if it disappears, this test notices the
+// allowance is stale.
+func TestStateFileExists(t *testing.T) {
+	if _, err := os.Stat(filepath.Join(repoRoot(t), stateFile)); err != nil {
+		t.Fatalf("%s: %v (remove its allowance from the policy)", stateFile, err)
 	}
 }

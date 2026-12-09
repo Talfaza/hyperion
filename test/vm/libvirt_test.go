@@ -402,14 +402,18 @@ func TestLibvirtWatch(t *testing.T) {
 			loginUID := strings.TrimSpace(uidOut)
 			kernel, _ := v.ssh("uname -r; findmnt -n -o SOURCE /boot || echo 'same fs as /'")
 
+			// The flood runs last: every rm is one rate-limit actor, so the
+			// flood's cleanup would otherwise use up the budget of the
+			// deletes checked below. (No quotes in the script: it is inside
+			// sh -c '…'.)
 			// Two watchers see the same activity: one raw (--no-merge), one
 			// merging the events of each change. The section markers are
 			// built at run time: the script's text is in events' cmdline.
 			out, err := v.ssh(`sudo sh -c '
 F=/etc/hyperion-watch-test
-/home/hyperion/hyperion-trace watch --format json --duration 30s > /tmp/watch.json 2> /tmp/watch.err &
+/home/hyperion/hyperion-trace watch --format json --duration 120s > /tmp/watch.json 2> /tmp/watch.err &
 W=$!
-/home/hyperion/hyperion-trace watch --no-merge --format json --duration 30s > /tmp/raw.json 2> /tmp/raw.err &
+/home/hyperion/hyperion-trace watch --no-merge --format json --duration 120s > /tmp/raw.json 2> /tmp/raw.err &
 R=$!
 i=0; until grep -q "^ready" /tmp/watch.err && grep -q "^ready" /tmp/raw.err; do i=$((i+1)); [ $i -gt 300 ] && break; sleep 0.1; done
 s() { sleep 0.4; }
@@ -432,6 +436,10 @@ sh -c "echo one > /etc/hyperion-race"; sh -c "echo two >> /etc/hyperion-race"; s
 echo "* * * * * root true" > /var/tmp/hyperion-payload && ln /var/tmp/hyperion-payload /etc/hyperion-linked; s
 rm $F /etc/hyperion-moved /boot/hyperion-boot-test /etc/hyperion-race /etc/hyperion-linked /var/tmp/hyperion-payload /etc/hyperion-app.conf
 rm -r /etc/hyperion-sub
+sleep 10
+mkdir -p /etc/hyperion-flood
+for i in $(seq 1 200); do echo x > /etc/hyperion-flood/f$i; [ $i = 100 ] && echo "# flood test" > /etc/sudoers.d/hyperion-flood-test; done; s
+rm -r /etc/hyperion-flood /etc/sudoers.d/hyperion-flood-test
 sleep 1; kill -INT $W $R; wait $W $R
 cat /tmp/raw.json; echo "=== $(echo merged)"; cat /tmp/watch.json; echo "=== $(echo stderr)"; cat /tmp/raw.err /tmp/watch.err'`)
 			if err != nil {
@@ -462,6 +470,7 @@ cat /tmp/raw.json; echo "=== $(echo merged)"; cat /tmp/watch.json; echo "=== $(e
 				Diff                 string
 				DiffNote             string `json:"diff_note"`
 				Redacted             bool
+				Suppressed           int
 			}
 			parse := func(text string) []ev {
 				var events []ev
@@ -500,7 +509,7 @@ cat /tmp/raw.json; echo "=== $(echo merged)"; cat /tmp/watch.json; echo "=== $(e
 					}
 				}
 				for _, e := range events {
-					if !strings.HasPrefix(e.Path, "/etc/") && !strings.HasPrefix(e.Path, "/boot/") {
+					if e.Op != "suppressed" && !strings.HasPrefix(e.Path, "/etc/") && !strings.HasPrefix(e.Path, "/boot/") {
 						t.Errorf("%s: event outside watched paths: %s %s", name, e.Op, e.Path)
 					}
 					if e.Path == "/etc/hostname" {
@@ -569,6 +578,14 @@ cat /tmp/raw.json; echo "=== $(echo merged)"; cat /tmp/watch.json; echo "=== $(e
 					return e.Path == "/etc/hyperion-app.conf" && e.Redacted &&
 						regexp.MustCompile(`^@@ -1,2 \+1,2 @@\n user = app\n-db_password = \[REDACTED:([0-9a-f]{6})\]\n\+db_password = \[REDACTED:([0-9a-f]{6})\]\n$`).MatchString(e.Diff)
 				},
+				// One shell writing 200 files: summarized past its budget...
+				"flood summarized": func(e ev) bool {
+					return e.Op == "suppressed" && e.Path == "/etc/hyperion-flood" && e.Comm == "sh" && e.Suppressed >= 100
+				},
+				// ...but its edit to a critical file in the middle still shows.
+				"critical edit during the flood shown": func(e ev) bool {
+					return e.Op == "create" && e.Path == "/etc/sudoers.d/hyperion-flood-test" && e.Comm == "sh"
+				},
 				// useradd rewrites /etc/shadow: reported, never shown.
 				"shadow change hidden": func(e ev) bool {
 					return e.Path == "/etc/shadow" && e.Diff == "" && e.DiffNote == "content changed (sensitive file, not shown)"
@@ -594,6 +611,15 @@ cat /tmp/raw.json; echo "=== $(echo merged)"; cat /tmp/watch.json; echo "=== $(e
 					t.Errorf("raw: --no-merge must not diff (%s %s)", e.Op, e.Path)
 				}
 			}
+			shownFlood := 0
+			for _, e := range merged {
+				if strings.HasPrefix(e.Path, "/etc/hyperion-flood/") && e.Comm == "sh" {
+					shownFlood++
+				}
+			}
+			if shownFlood > 50 {
+				t.Errorf("merged: %d flood changes shown, want at most the rate limit (50)", shownFlood)
+			}
 			if len(raw) > 0 && len(merged) >= len(raw) {
 				t.Errorf("merging did not reduce %d raw events (got %d)", len(raw), len(merged))
 			}
@@ -602,6 +628,220 @@ cat /tmp/raw.json; echo "=== $(echo merged)"; cat /tmp/watch.json; echo "=== $(e
 }
 
 var passwordHash = regexp.MustCompile(`:\$[0-9a-z]+\$`)
+
+// TestLibvirtWatchState checks --state-dir end to end: changes made while
+// watch is stopped are reported when it starts again, and nothing secret is
+// ever written to the state directory.
+func TestLibvirtWatchState(t *testing.T) {
+	for _, tool := range []string{"virsh", "virt-install", "qemu-img", "genisoimage", "ssh", "scp", "ssh-keygen", "passt"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not installed", tool)
+		}
+	}
+	h := setup(t)
+	home, _ := os.UserHomeDir()
+	cache := env("HYPERION_VM_CACHE", filepath.Join(home, ".cache/hyperion-vm"))
+	for _, img := range cloudImages {
+		t.Run(img.name, func(t *testing.T) {
+			base := fetch(t, cache, img)
+			v := boot(t, img, base, cache)
+			v.scp(h.bin, "/home/hyperion/hyperion-trace")
+			// No quotes inside: the script is in sh -c '…'.
+			out, err := v.ssh(`sudo sh -c '
+D=/var/lib/hyperion/watch
+run() {
+  /home/hyperion/hyperion-trace watch --state-dir $D --format json --duration 120s > /tmp/$1.json 2> /tmp/$1.err &
+  P=$!
+  i=0; until grep -q "^ready" /tmp/$1.err; do i=$((i+1)); [ $i -gt 300 ] && break; sleep 0.1; done
+  sleep 1; kill -INT $P; wait $P
+}
+printf "user = app\ndb_password = before1secret\n" > /etc/hyperion-state.conf
+echo x > /etc/hyperion-state-gone
+MODE=$(stat -c %a /etc/shadow)
+run first
+printf "user = app\ndb_password = after2secret\n" > /etc/hyperion-state.conf
+rm /etc/hyperion-state-gone
+echo hello > /etc/hyperion-state-new
+chmod 644 /etc/shadow
+run second
+chmod $MODE /etc/shadow
+rm -f /etc/hyperion-state.conf /etc/hyperion-state-new
+echo "=== $(echo first)"; cat /tmp/first.json
+echo "=== $(echo second)"; cat /tmp/second.json
+echo "=== $(echo stderr)"; cat /tmp/first.err /tmp/second.err
+echo "=== $(echo perms)"; stat -c "%a %U %n" $D $D/*
+echo "=== $(echo leak)"; grep -rl -e before1secret -e after2secret $D || echo none'`)
+			if err != nil {
+				t.Fatalf("watch run: %v\n%s", err, out)
+			}
+			sections := map[string]string{}
+			for _, part := range strings.Split(out, "\n=== ")[1:] {
+				name, body, _ := strings.Cut(part, "\n")
+				sections[name] = strings.TrimSpace(body)
+			}
+			t.Logf("stderr:\n%s\nperms:\n%s", sections["stderr"], sections["perms"])
+			type ev struct {
+				Op, Path, Diff, Comm string
+				Offline              bool
+				Mode                 *uint32
+			}
+			parse := func(text string) []ev {
+				var events []ev
+				for _, line := range strings.Split(text, "\n") {
+					var e ev
+					if line != "" && json.Unmarshal([]byte(line), &e) == nil {
+						events = append(events, e)
+					}
+				}
+				return events
+			}
+			for _, e := range parse(sections["first"]) {
+				if e.Offline {
+					t.Errorf("first run (no saved state) reported an offline change: %s %s", e.Op, e.Path)
+				}
+			}
+			offline := map[string]ev{}
+			for _, e := range parse(sections["second"]) {
+				if e.Offline {
+					offline[e.Path] = e
+					t.Logf("  offline %-6s %-30s %q", e.Op, e.Path, e.Diff)
+				}
+			}
+			tagLine := regexp.MustCompile(`^@@ -1,2 \+1,2 @@\n user = app\n-db_password = \[REDACTED:([0-9a-f]{6})\]\n\+db_password = \[REDACTED:([0-9a-f]{6})\]\n$`)
+			if e := offline["/etc/hyperion-state.conf"]; e.Op != "write" || !tagLine.MatchString(e.Diff) {
+				t.Errorf("rotated password: %s %q", e.Op, e.Diff)
+			} else if m := tagLine.FindStringSubmatch(e.Diff); m[1] == m[2] {
+				t.Error("the two passwords got the same tag")
+			}
+			if e := offline["/etc/hyperion-state-gone"]; e.Op != "delete" || e.Diff != "@@ -1 +0,0 @@\n-x\n" {
+				t.Errorf("deleted file: %s %q", e.Op, e.Diff)
+			}
+			if e := offline["/etc/hyperion-state-new"]; e.Op != "create" || e.Diff != "@@ -0,0 +1 @@\n+hello\n" {
+				t.Errorf("created file: %s %q", e.Op, e.Diff)
+			}
+			if e := offline["/etc/shadow"]; e.Op != "chmod" || e.Mode == nil || *e.Mode != 0o644 || e.Diff != "" {
+				t.Errorf("/etc/shadow chmod: %s mode %v", e.Op, e.Mode)
+			}
+			if sections["leak"] != "none" {
+				t.Errorf("a password was written to the state directory: %s", sections["leak"])
+			}
+			for _, line := range strings.Split(sections["perms"], "\n") {
+				f := strings.Fields(line)
+				if len(f) != 3 || f[1] != "root" || (f[2] == "/var/lib/hyperion/watch" && f[0] != "700") || (f[2] != "/var/lib/hyperion/watch" && f[0] != "600") {
+					t.Errorf("state permissions: %q", line)
+				}
+			}
+			if strings.Contains(out, "before1secret") || strings.Contains(sections["second"], "after2secret") {
+				t.Error("a password leaked into watch output")
+			}
+		})
+	}
+}
+
+// TestLibvirtWatchService installs watch the way the packages do (binary,
+// unit, maintainer scripts) and runs it as hyperion-watch.service: installed
+// disabled, events in the journal, offline changes across a restart, the
+// state directory private, and removal stops it.
+func TestLibvirtWatchService(t *testing.T) {
+	for _, tool := range []string{"virsh", "virt-install", "qemu-img", "genisoimage", "ssh", "scp", "ssh-keygen", "passt"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not installed", tool)
+		}
+	}
+	h := setup(t)
+	pkg, err := filepath.Abs("../../packaging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	home, _ := os.UserHomeDir()
+	cache := env("HYPERION_VM_CACHE", filepath.Join(home, ".cache/hyperion-vm"))
+	for _, img := range cloudImages {
+		t.Run(img.name, func(t *testing.T) {
+			base := fetch(t, cache, img)
+			v := boot(t, img, base, cache)
+			v.scp(h.bin, "/home/hyperion/hyperion-trace")
+			v.scp(filepath.Join(pkg, "systemd/hyperion-watch.service"), "/home/hyperion/hyperion-watch.service")
+			for _, s := range []string{"postinstall", "preremove", "postremove"} {
+				v.scp(filepath.Join(pkg, "scripts", s+".sh"), "/home/hyperion/"+s+".sh")
+			}
+			// No quotes inside: the script is in sh -c '…'.
+			out, err := v.ssh(`sudo sh -c '
+ready() { i=0; until journalctl -u hyperion-watch -o cat --since "$1" | grep -q "^ready"; do i=$((i+1)); [ $i -gt 300 ] && break; sleep 0.1; done; }
+install -m 755 /home/hyperion/hyperion-trace /usr/bin/hyperion-trace
+install -m 644 /home/hyperion/hyperion-watch.service /usr/lib/systemd/system/hyperion-watch.service
+sh /home/hyperion/postinstall.sh configure
+echo "=== $(echo installed)"; systemctl is-enabled hyperion-watch; systemctl is-active hyperion-watch
+T1=$(date "+%Y-%m-%d %H:%M:%S")
+systemctl enable --now hyperion-watch >/dev/null 2>&1
+ready "$T1"
+printf "user = app\ndb_password = svc1secret\n" > /etc/hyperion-svc.conf
+sleep 2
+systemctl stop hyperion-watch
+echo offline >> /etc/hyperion-svc.conf
+T2=$(date "+%Y-%m-%d %H:%M:%S")
+systemctl start hyperion-watch
+ready "$T2"
+sleep 1
+echo "=== $(echo journal)"; journalctl -u hyperion-watch -o cat --since "$T1"
+echo "=== $(echo state)"; stat -c "%a %U %n" /var/lib/hyperion/watch
+echo "=== $(echo security)"; systemd-analyze security hyperion-watch --no-pager 2>&1 | tail -1
+sh /home/hyperion/preremove.sh remove
+sh /home/hyperion/postremove.sh remove
+echo "=== $(echo removed)"; systemctl is-enabled hyperion-watch; systemctl is-active hyperion-watch
+rm -f /etc/hyperion-svc.conf'`)
+			if err != nil {
+				t.Fatalf("service run: %v\n%s", err, out)
+			}
+			sections := map[string]string{}
+			for _, part := range strings.Split("\n"+out, "\n=== ")[1:] {
+				name, body, _ := strings.Cut(part, "\n")
+				sections[name] = strings.TrimSpace(body)
+			}
+			t.Logf("journal:\n%s", sections["journal"])
+			t.Logf("systemd-analyze security: %s", sections["security"])
+			if got := strings.Fields(sections["installed"]); len(got) != 2 || got[0] != "disabled" || got[1] != "inactive" {
+				t.Errorf("after install: %q, want disabled and inactive", sections["installed"])
+			}
+			if got := strings.Fields(sections["removed"]); len(got) != 2 || got[0] != "disabled" || got[1] != "inactive" {
+				t.Errorf("after removal: %q, want disabled and inactive", sections["removed"])
+			}
+			if sections["state"] != "700 root /var/lib/hyperion/watch" {
+				t.Errorf("state directory: %q", sections["state"])
+			}
+			type ev struct {
+				Op, Path, Diff, Comm string
+				Offline              bool
+			}
+			var live, offline bool
+			for _, line := range strings.Split(sections["journal"], "\n") {
+				var e ev
+				if json.Unmarshal([]byte(line), &e) != nil || e.Path != "/etc/hyperion-svc.conf" {
+					continue
+				}
+				switch {
+				case !e.Offline && e.Op == "create" && strings.Contains(e.Diff, "+db_password = [REDACTED:"):
+					live = true
+				case e.Offline && e.Op == "write" && strings.HasSuffix(e.Diff, "+offline\n"):
+					offline = true
+				}
+			}
+			if !live {
+				t.Error("the live change was not in the journal")
+			}
+			if !offline {
+				t.Error("the change made while the service was stopped was not reported")
+			}
+			if strings.Contains(out, "svc1secret") {
+				t.Error("a password reached the journal")
+			}
+			for _, bad := range []string{"panic", "permission denied", "operation not permitted", "load eBPF"} {
+				if strings.Contains(strings.ToLower(sections["journal"]), strings.ToLower(bad)) {
+					t.Errorf("journal mentions %q", bad)
+				}
+			}
+		})
+	}
+}
 
 func deref(p *uint32) any {
 	if p == nil {

@@ -25,6 +25,8 @@ func newWatchCmd() *cobra.Command {
 	var duration time.Duration
 	var paths []string
 	var noMerge, noDiff bool
+	var rateLimit int
+	var stateDir string
 	cmd := &cobra.Command{
 		Use:   "watch",
 		Short: "Report changes to watched files live, with who made them (experimental, eBPF)",
@@ -73,7 +75,14 @@ func newWatchCmd() *cobra.Command {
 			ready := func() {
 				fmt.Fprintf(os.Stderr, "ready: watching %s (Ctrl+C to stop)\n", strings.Join(shown, ", "))
 			}
-			opt := watch.Options{Paths: paths, Warn: warn, Ready: ready, Merge: mergeWindow, Diff: !noDiff}
+			if rateLimit < 0 {
+				return fmt.Errorf("invalid --rate-limit %d", rateLimit)
+			}
+			if stateDir != "" && (noMerge || noDiff) {
+				return errors.New("--state-dir keeps the diff baseline: it can't be used with --no-merge or --no-diff")
+			}
+			opt := watch.Options{Paths: paths, Warn: warn, Ready: ready, Merge: mergeWindow, Diff: !noDiff,
+				RateLimit: rateLimit, StateDir: stateDir}
 			if noMerge {
 				opt.Merge, opt.Diff = 0, false
 			}
@@ -91,7 +100,7 @@ func newWatchCmd() *cobra.Command {
 				return err
 			}
 			if st.Dropped > 0 {
-				warn(fmt.Sprintf("%d events dropped (ring buffer full)", st.Dropped))
+				warn(fmt.Sprintf("%d events lost in total (ring buffer full)", st.Dropped))
 			}
 			return nil
 		},
@@ -101,6 +110,8 @@ func newWatchCmd() *cobra.Command {
 	cmd.Flags().StringSliceVar(&paths, "paths", nil, "directories to watch (default: "+strings.Join(watch.DefaultPaths, ",")+")")
 	cmd.Flags().BoolVar(&noMerge, "no-merge", false, "report every raw event instead of one line per change (implies --no-diff)")
 	cmd.Flags().BoolVar(&noDiff, "no-diff", false, "don't show what changed in the file's content")
+	cmd.Flags().StringVar(&stateDir, "state-dir", "", "keep the baseline here across restarts and report changes made while watch was not running\n(e.g. /var/lib/hyperion/watch; root-only, created 0700; the only thing watch writes)")
+	cmd.Flags().IntVar(&rateLimit, "rate-limit", 50, "changes shown per process every 10s before the rest are summarized (0: no limit); critical files are always shown")
 	return cmd
 }
 
@@ -129,6 +140,10 @@ func formatEvent(e watch.Event, names *userNames) string {
 	if e.LoginUID != nil && *e.LoginUID != e.EUID {
 		who = names.name(*e.LoginUID) + " → " + who
 	}
+	by := ""
+	if e.Offline {
+		by = "while watch was not running (after " + e.NotBefore.Local().Format("2006-01-02 15:04:05") + "), by an unknown process"
+	}
 	// Everything below comes from the watched system: sanitize it.
 	what := watchPath.Render(report.Sanitize(e.Path))
 	switch {
@@ -136,6 +151,8 @@ func formatEvent(e watch.Event, names *userNames) string {
 		what = report.Sanitize(e.From) + " → " + what
 	case e.Op == watch.OpRename || e.Op == watch.OpLink:
 		what = "(from outside watched paths) → " + what
+	case e.Op == watch.OpSuppressed:
+		what += fmt.Sprintf(" %d more changes not shown (rate limit)", e.Suppressed)
 	}
 	// Mode and owner changes are shown whatever the change's main op is: a
 	// merged write + chmod must not hide the chmod.
@@ -167,11 +184,14 @@ func formatEvent(e watch.Event, names *userNames) string {
 			process = process[:79] + "…"
 		}
 	}
+	if by == "" {
+		by = fmt.Sprintf("by %s · %s (pid %d, parent %d)", who, process, e.PID, e.PPID)
+	}
 	line := fmt.Sprintf("%s %-9s %s  %s",
 		watchTime.Render(e.Time.Format("15:04:05.000")),
 		watchOp.Render(string(e.Op)),
 		what,
-		watchTime.Render(fmt.Sprintf("by %s · %s (pid %d, parent %d)", who, process, e.PID, e.PPID)))
+		watchTime.Render(by))
 	return line + formatDiff(e)
 }
 

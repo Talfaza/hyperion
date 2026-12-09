@@ -1,0 +1,51 @@
+# Hyperion Trace watch: reports changes to /etc, /boot, /root/.ssh and
+# /usr/local/{bin,sbin} as JSON lines in the journal, with who made them.
+# Installed disabled: systemctl enable --now hyperion-watch
+# Read the events: journalctl -u hyperion-watch -o cat
+[Unit]
+Description=Hyperion Trace watch (live configuration change monitoring)
+Documentation=man:hyperion-trace(1) https://github.com/Talfaza/hyperion
+After=local-fs.target
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/hyperion-trace watch --format json --state-dir /var/lib/hyperion/watch
+Restart=on-failure
+RestartSec=5s
+SyslogIdentifier=hyperion-watch
+
+# The baseline kept across restarts (see --state-dir): the only thing watch
+# writes. systemd creates it root-owned, 0700.
+StateDirectory=hyperion/watch
+StateDirectoryMode=0700
+UMask=0077
+
+# Root, but only what eBPF and reading root-only files need.
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_RESOURCE CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+SecureBits=noroot-locked
+
+# Everything read-only except the state directory; no network at all.
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service bpf
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
